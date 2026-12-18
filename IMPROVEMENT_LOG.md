@@ -63,26 +63,29 @@ Done:
 - **Letter segmentation (finding 11).** `tools/segment.py`: a pen-up gap containing ≥ 0.15 s
   of stillness ends a letter. 30/30 random simulated five-letter words segmented within
   5 samples of the truth; tests in `tests/test_segment.py`.
-- **Small items (finding 6 of the list).** `reconstruct_tip` lost its unused `pen` argument;
+- **Small items (round 1 Next list, item 6).** `reconstruct_tip` lost its unused `pen` argument;
   `train.py` uses CUDA when present.
 - **CI.** New `experiments` workflow retrains on every PR that touches `sim.py`/`train.py`
   and puts the accuracy table in the run summary.
 - Report text now names the LSM6DS3TR-C.
 
-Checked: 29 tests pass locally (numpy stand-in for scipy here); firmware compile and
-retraining run in CI. Nothing tested on hardware.
+Checked: 29 tests pass locally (numpy stand-in for scipy here) and in CI; the firmware
+compiles in CI (so the library's `readRegisterRegion`/`writeRegister` are usable). The
+`experiments` run (about 40 min on a CPU runner) gave 99.2% for the main model with the
+datasheet noise, unchanged from before; dropping the accelerometer calibration or the gyro
+offset removal changes nothing for the trained model (99.3%), so their value is in the
+shape rebuild. README updated with these numbers. Nothing tested on hardware.
 
 ## Next (in order)
 
-1. **Update the README accuracy numbers** from the `experiments` run of round 2.
-2. **Gyro digital low-pass.** Confirm the LSM6DS3TR-C's CTRL1_XL / CTRL4_C / CTRL6_C bits in
+1. **Gyro digital low-pass.** Confirm the LSM6DS3TR-C's CTRL1_XL / CTRL4_C / CTRL6_C bits in
    the TR-C datasheet (the ST site wasn't reachable from here) before setting the filters;
    the Seeed library's `accelBandWidth` setting was written for the older LSM6DS3.
-3. **Bluetooth privacy (finding 6).** Require bonding with LE Secure Connections where
+2. **Bluetooth privacy (finding 6).** Require bonding with LE Secure Connections where
    ArduinoBLE supports it on this core.
-4. **Battery (finding 12).** Blink instead of a solid LED; sleep the IMU and microphone while
+3. **Battery (finding 12).** Blink instead of a solid LED; sleep the IMU and microphone while
    disconnected.
-5. **Segmenter in the pipeline.** Use `segment.py` to cut a simulated word stream and train
+4. **Segmenter in the pipeline.** Use `segment.py` to cut a simulated word stream and train
    or test on the cut letters, to see how much imperfect cuts cost.
-6. Retune `PEN_ON_DB` / `PEN_OFF_DB` and the still thresholds once real recordings exist
+5. Retune `PEN_ON_DB` / `PEN_OFF_DB` and the still thresholds once real recordings exist
    (needs the hardware).

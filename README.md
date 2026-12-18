@@ -107,13 +107,16 @@ The blind read in Approach B is a manual step: someone (a person or a vision mod
 says the read hasn't been done. The median shape error is computed from the key.
 
 The simulated sensor uses the LSM6DS3TR-C's datasheet figures (offsets of about ±40 mg
-and ±10 dps, noise of 90 µg/√Hz and 7 mdps/√Hz). The numbers below are from before that
-change, with a smaller, guessed offset; the `experiments` workflow re-runs the training on
-every pull request that changes the simulation, and the run summary shows the new numbers.
+and ±10 dps, noise of 90 µg/√Hz and 7 mdps/√Hz). The `experiments` workflow re-runs the
+training on every pull request that changes the simulation (Dec 18 run, mean of 3 seeds):
 
-- **Trained AI on raw motion:** 99% of capital letters correct for writers it never saw.
+- **Trained AI on raw motion:** 99.2% of capital letters correct for writers it never saw.
   The key step is correcting for how the cap is rotated on the pencil, using gravity
-  while the pencil is still. Without it, accuracy is 92%.
+  while the pencil is still. Without it, accuracy is 91.6% (72.6% with only 5 training
+  writers). Training on 2, 5 and 10 writers gives 82.5%, 95.4% and 99.1%. The sensor
+  offsets barely matter here (99.3% without the accelerometer calibration or the gyro
+  offset removal), and neither does 10x the sensor noise (99.0%); they matter for
+  rebuilding the shape below.
 - **Rebuild the shape, then let a vision model read it:** 75–90% read correctly in manual
   blind reads.
 
