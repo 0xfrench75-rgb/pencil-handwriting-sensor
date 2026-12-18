@@ -12,6 +12,8 @@
 //   [0]     0xA5 sync
 //   [1]     sequence number (wraps at 256, use it to detect dropped samples)
 //   [2..13] int16 ax, ay, az, gx, gy, gz  (raw; see ACC_LSB_G / GYR_LSB_DPS)
+//           The gyro values are sent raw, offset included; the host removes the offset
+//           using the still moments (see simulation/sim.py remove_gyro_bias).
 //   [14]    flags: bit0 pen on paper, bit1 pencil still, bit2 button held
 //   [15]    microphone scratch level, 0.5 dB per step above the noise floor
 //
@@ -35,8 +37,20 @@ constexpr float PEN_ON_DB = 9.0f;
 constexpr float PEN_OFF_DB = 5.0f;
 constexpr uint32_t PEN_HOLD_MS = 40;  // keep "pen down" through 40 ms gaps in the scratch
 
-constexpr float STILL_GYRO_DPS = 3.0f;
-constexpr float STILL_ACC_G = 0.03f;
+// Stillness. The LSM6DS3TR-C's gyro reads up to about +-10 dps when not turning (its
+// zero-rate offset), so comparing the raw rate to a fixed threshold could miss every still
+// moment. Instead the firmware tests how much the readings vary over the last 100 ms, which the
+// offset doesn't change, and learns the offset itself during still moments.
+constexpr float STILL_GYRO_SD_DPS = 0.5f;  // gyro noise is ~0.07 dps rms, writing is far above
+constexpr float STILL_ACC_SD_G = 0.01f;
+constexpr float STILL_GYRO_DPS = 3.0f;     // after the learned offset is removed
+constexpr int STILL_WINDOW = 10;           // samples (100 ms) the variance is measured over
+constexpr float BIAS_ALPHA = 0.02f;        // offset learning rate while still
+
+// LSM6DS3TR-C registers used for the burst read.
+constexpr uint8_t REG_CTRL3_C = 0x12;
+constexpr uint8_t CTRL3_C_BDU_IF_INC = 0x44;  // block data update + address auto-increment
+constexpr uint8_t REG_OUTX_L_G = 0x22;        // gx, gy, gz, ax, ay, az follow (12 bytes)
 
 LSM6DS3 imu(I2C_MODE, 0x6A);
 
@@ -64,6 +78,62 @@ bool streaming = true;
 uint8_t seq = 0;
 uint32_t nextSampleUs = 0;
 uint32_t lastBatteryMs = 0;
+
+// Last STILL_WINDOW samples, for the stillness test.
+float gyroWin[STILL_WINDOW][3];
+float accWin[STILL_WINDOW];
+int winPos = 0, winFill = 0;
+float gyroBias[3] = {0, 0, 0};
+bool biasKnown = false;
+
+// Adds a sample to the window, learns the gyro offset while still, returns the still flag.
+bool updateStill(const float gDps[3], float accG) {
+  for (int i = 0; i < 3; i++) gyroWin[winPos][i] = gDps[i];
+  accWin[winPos] = accG;
+  winPos = (winPos + 1) % STILL_WINDOW;
+  if (winFill < STILL_WINDOW) winFill++;
+  if (winFill < STILL_WINDOW) return false;
+
+  float gMean[3] = {0, 0, 0}, aMean = 0;
+  for (int k = 0; k < STILL_WINDOW; k++) {
+    for (int i = 0; i < 3; i++) gMean[i] += gyroWin[k][i];
+    aMean += accWin[k];
+  }
+  for (int i = 0; i < 3; i++) gMean[i] /= STILL_WINDOW;
+  aMean /= STILL_WINDOW;
+  float gVar = 0, aVar = 0;
+  for (int k = 0; k < STILL_WINDOW; k++) {
+    for (int i = 0; i < 3; i++) gVar += sq(gyroWin[k][i] - gMean[i]);
+    aVar += sq(accWin[k] - aMean);
+  }
+  gVar /= STILL_WINDOW;
+  aVar /= STILL_WINDOW;
+
+  bool quiet = sqrtf(gVar) < STILL_GYRO_SD_DPS && sqrtf(aVar) < STILL_ACC_SD_G;
+  if (quiet) {
+    for (int i = 0; i < 3; i++) {
+      if (!biasKnown) gyroBias[i] = gMean[i];
+      else gyroBias[i] += BIAS_ALPHA * (gMean[i] - gyroBias[i]);
+    }
+    biasKnown = true;
+  }
+  float rate = 0;
+  for (int i = 0; i < 3; i++) rate += sq(gDps[i] - gyroBias[i]);
+  // A slow steady turn varies little too, so the offset-corrected rate must also be small.
+  return quiet && sqrtf(rate) < STILL_GYRO_DPS;
+}
+
+// Reads gyro and accelerometer in one I2C transaction, so all six values come from the
+// same sample (six separate reads could straddle a sensor update).
+bool readImu(int16_t a[3], int16_t g[3]) {
+  uint8_t b[12];
+  if (imu.readRegisterRegion(b, REG_OUTX_L_G, sizeof(b)) != 0) return false;
+  for (int i = 0; i < 3; i++) {
+    g[i] = (int16_t)(b[2 * i] | (b[2 * i + 1] << 8));
+    a[i] = (int16_t)(b[6 + 2 * i] | (b[6 + 2 * i + 1] << 8));
+  }
+  return true;
+}
 
 void onPdmData() {
   int bytes = PDM.available();
@@ -174,6 +244,7 @@ void setup() {
       delay(100);
     }
   }
+  imu.writeRegister(REG_CTRL3_C, CTRL3_C_BDU_IF_INC);
 
   PDM.onReceive(onPdmData);
   PDM.setBufferSize(PDM_BUFFER_BYTES);
@@ -213,14 +284,19 @@ void loop() {
   nextSampleUs += SAMPLE_US;
   if ((int32_t)(micros() - nextSampleUs) > 5 * (int32_t)SAMPLE_US) nextSampleUs = micros();  // don't burst after a long stall
 
-  int16_t ax = imu.readRawAccelX(), ay = imu.readRawAccelY(), az = imu.readRawAccelZ();
-  int16_t gx = imu.readRawGyroX(), gy = imu.readRawGyroY(), gz = imu.readRawGyroZ();
+  int16_t a[3], g[3];
+  if (!readImu(a, g)) {  // skip this sample; bumping seq makes the host record it as lost
+    seq++;
+    return;
+  }
+  int16_t ax = a[0], ay = a[1], az = a[2];
+  int16_t gx = g[0], gy = g[1], gz = g[2];
   float micDb = readMicDb();
   updatePen(micDb);
 
-  float gyroDps = sqrtf((float)gx * gx + (float)gy * gy + (float)gz * gz) * GYR_LSB_DPS;
+  float gDps[3] = {gx * GYR_LSB_DPS, gy * GYR_LSB_DPS, gz * GYR_LSB_DPS};
   float accG = sqrtf((float)ax * ax + (float)ay * ay + (float)az * az) * ACC_LSB_G;
-  bool still = gyroDps < STILL_GYRO_DPS && fabsf(accG - 1.0f) < STILL_ACC_G;
+  bool still = updateStill(gDps, accG);
   bool button = digitalRead(BUTTON_PIN) == LOW;
 
   if (!connected) {

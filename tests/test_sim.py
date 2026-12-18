@@ -36,7 +36,7 @@ def test_reconstruction_on_clean_data_is_close():
     errs = []
     for letter in "ACELOSZ":
         s = sim.simulate(letter, w, rng)
-        rec = sim.reconstruct_tip(s["imu_top"], s["pen"], w["pencil_len"], w["azim"])
+        rec = sim.reconstruct_tip(s["imu_top"], w["pencil_len"], w["azim"])
         true = s["tip_xy"] - s["tip_xy"][0]
         m = s["pen"]
         errs.append(np.sqrt(((rec - true)[m] ** 2).sum(1)).mean() / w["height"])

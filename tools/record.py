@@ -1,13 +1,16 @@
 """Record PencilCap data over Bluetooth into a CSV file.
 
     pip install bleak
+    python tools/record.py --calibrate-acc           # once per board: six still poses
     python tools/record.py --calibrate-axes          # once per board: pencil upright, tip down
     python tools/record.py --label A --out data/A_001.csv
 
 Values are converted to the units the simulation uses: accelerometer in m/s²
 (specific force, gravity included) and gyroscope in rad/s. With an axis file (made by
 --calibrate-axes, default `axes.json`), the axes are also turned into the simulation's
-frame, where z runs along the pencil from the tip to the top.
+frame, where z runs along the pencil from the tip to the top. With an offset file (made by
+--calibrate-acc, default `acc_offset.json`), the accelerometer's zero-g offset (typically
+up to 40 mg on this chip) is subtracted first.
 
 CSV columns:
     t        seconds on the device clock (sample index x 10 ms), steady even when
@@ -35,8 +38,8 @@ HEADER = ["t", "host_t", "seq", "ax", "ay", "az", "gx", "gy", "gz", "pen", "stil
 NO_DATA_TIMEOUT_S = 3.0
 
 
-def sample_row(index, sample, host_t, label, axis_map):
-    acc = pp.apply_axis_map(axis_map, sample.acc)
+def sample_row(index, sample, host_t, label, axis_map, acc_offset=(0.0, 0.0, 0.0)):
+    acc = pp.apply_axis_map(axis_map, pp.apply_acc_offset(acc_offset, sample.acc))
     gyr = pp.apply_axis_map(axis_map, sample.gyr)
     return [f"{index * pp.SAMPLE_PERIOD_S:.2f}", f"{host_t:.4f}", sample.seq, *(f"{v:.4f}" for v in acc + gyr),
             sample.pen, sample.still, sample.button, sample.mic_db, label]
@@ -95,6 +98,10 @@ async def record(args):
     else:
         print(f"No axis file ({args.axes}); writing raw chip axes. Run --calibrate-axes first "
               "so the data matches the simulation's frame.")
+    acc_offset = (0.0, 0.0, 0.0)
+    if args.acc_offset and os.path.exists(args.acc_offset):
+        acc_offset = pp.load_acc_offset(args.acc_offset)
+        print(f"Using accelerometer offset from {args.acc_offset}")
     dev = await find_device()
     tracker = pp.SeqTracker()
     stats = {"n": 0, "pen": 0}
@@ -107,7 +114,7 @@ async def record(args):
             index, missing = tracker.update(s.seq)
             if missing:
                 w.writerows(gap_rows(index - missing, missing, args.label))
-            w.writerow(sample_row(index, s, host_t, args.label, axis_map))
+            w.writerow(sample_row(index, s, host_t, args.label, axis_map, acc_offset))
             stats["n"] += 1
             stats["pen"] += s.pen
 
@@ -120,8 +127,17 @@ async def record(args):
     print(f"Done: {stats['n']} samples, {tracker.lost} lost.")
 
 
-async def calibrate_axes(args):
-    dev = await find_device()
+POSES = [
+    "Lay the cap flat, top side up",
+    "Turn it over, top side down",
+    "Stand it on its left edge",
+    "Stand it on its right edge",
+    "Stand it upright, USB port down",
+    "Stand it upside down, USB port up",
+]
+
+
+async def still_mean(dev, seconds=2):
     sums, n = [0.0, 0.0, 0.0], 0
 
     def on_sample(s, _):
@@ -130,11 +146,33 @@ async def calibrate_axes(args):
             sums[i] += s.acc[i]
         n += 1
 
-    print("Hold the pencil upright, tip down on the table, and keep it still...")
-    await stream(dev, 3, on_sample)
+    await stream(dev, seconds, on_sample)
     if n == 0:
         raise SystemExit("No samples arrived.")
-    mean = [v / n for v in sums]
+    return [v / n for v in sums]
+
+
+async def calibrate_acc(args):
+    """Measure the accelerometer's zero-g offset from six still poses (a sphere fit)."""
+    dev = await find_device()
+    means = []
+    for i, pose in enumerate(POSES, 1):
+        await asyncio.to_thread(input, f"Pose {i}/6: {pose}, keep it still, then press Enter...")
+        means.append(await still_mean(dev))
+        print(f"  read {tuple(round(v, 2) for v in means[-1])} m/s²")
+    offset, radius = pp.fit_acc_offset(means)
+    pp.save_acc_offset(args.acc_offset, offset, radius)
+    mg = tuple(round(v / pp.G * 1000) for v in offset)
+    print(f"Offset {mg} mg. Saved {args.acc_offset}.")
+    print(f"Check: the fitted gravity is {radius:.2f} m/s² (should be about 9.81).")
+
+
+async def calibrate_axes(args):
+    dev = await find_device()
+    print("Hold the pencil upright, tip down on the table, and keep it still...")
+    mean = await still_mean(dev, 3)
+    if args.acc_offset and os.path.exists(args.acc_offset):
+        mean = list(pp.apply_acc_offset(pp.load_acc_offset(args.acc_offset), mean))
     m = pp.axis_map_from_still(mean)
     pp.save_axis_map(args.axes, m, mean)
     z = pp.apply_axis_map(m, mean)
@@ -150,5 +188,12 @@ if __name__ == "__main__":
     p.add_argument("--axes", default="axes.json", help="axis map file written by --calibrate-axes")
     p.add_argument("--calibrate-axes", action="store_true",
                    help="find which chip axis runs along the pencil and save it to --axes")
+    p.add_argument("--acc-offset", default="acc_offset.json",
+                   help="accelerometer offset file written by --calibrate-acc")
+    p.add_argument("--calibrate-acc", action="store_true",
+                   help="measure the accelerometer offset from six still poses and save it to --acc-offset")
     a = p.parse_args()
-    asyncio.run(calibrate_axes(a) if a.calibrate_axes else record(a))
+    if a.calibrate_acc:
+        asyncio.run(calibrate_acc(a))
+    else:
+        asyncio.run(calibrate_axes(a) if a.calibrate_axes else record(a))

@@ -37,20 +37,52 @@ real scipy). Firmware compile is checked only by CI. Nothing tested on hardware.
 
 Not changed: no license file (the owner picks one); the simulation's noise numbers.
 
+## 2026-12-18, round 2
+
+Done:
+- **Sensor bias (finding 4).** Checked ST's LSM6DS3 datasheet (table 3): zero-g offset typ.
+  ±40 mg, zero-rate level typ. ±10 dps, noise 90 µg/√Hz and 7 mdps/√Hz.
+  - Simulation: `add_sensor_noise` now uses those figures (offsets drawn at ~half the
+    typical value as 1 sigma). New `remove_gyro_bias` subtracts the still moment's gyro
+    reading; `train.py` applies it. Uncalibrated accelerometer offset raised the median
+    rebuilt-letter error from 0.14 to 0.19 of letter height (4 writers x 26 letters).
+  - Accelerometer calibration: `pencilproto.fit_acc_offset` (sphere fit, pure Python) and
+    `record.py --calibrate-acc` (six still poses → `acc_offset.json`, subtracted from every
+    recording). With it the simulated error is back to 0.14 (`acc_calibrated=True`, ~5 mg left).
+  - Firmware: the still flag tested the raw gyro rate against 3 dps, which a ±10 dps
+    offset could make never true. It now uses the spread over the last 100 ms (10-sample
+    window) and learns the gyro offset during still moments. A Python model of this
+    detector on simulated words with 6–9 dps offsets learned the offset to 0.04 dps and gave
+    still flags that segmented every word correctly. (An exponential moving variance was
+    tried first: it needed ~60 samples to settle after motion, longer than the pauses.)
+  - `train.py`: two new experiments, `no_acc_calibration` and `no_gyro_bias_removal`.
+- **Sensor smoothing (finding 10), part.** One 12-byte burst read of gyro + accelerometer
+  with block data update on (CTRL3_C = 0x44), so all six values come from one sample.
+  A read error now bumps the sequence number so the host logs it as lost. The digital
+  low-pass is not changed yet (see Next).
+- **Letter segmentation (finding 11).** `tools/segment.py`: a pen-up gap containing ≥ 0.15 s
+  of stillness ends a letter. 30/30 random simulated five-letter words segmented within
+  5 samples of the truth; tests in `tests/test_segment.py`.
+- **Small items (finding 6 of the list).** `reconstruct_tip` lost its unused `pen` argument;
+  `train.py` uses CUDA when present.
+- **CI.** New `experiments` workflow retrains on every PR that touches `sim.py`/`train.py`
+  and puts the accuracy table in the run summary.
+- Report text now names the LSM6DS3TR-C.
+
+Checked: 29 tests pass locally (numpy stand-in for scipy here); firmware compile and
+retraining run in CI. Nothing tested on hardware.
+
 ## Next (in order)
 
-1. **Sensor bias (finding 4).** Estimate gyro bias at boot and during still moments in the
-   firmware and subtract it before the stillness test, or test stillness on short-window
-   variance. Then change `sim.add_sensor_noise` to LSM6DS3TR-C levels (datasheet: about
-   ±40 mg, ±10 dps typical offset) and its docstring, rerun `train.py`, and update the
-   README numbers. The report text still says LSM6DSOX/BMI270.
-2. **Sensor smoothing (finding 10).** Turn on the chip's digital low-pass at 104 Hz, or read
-   the FIFO, and burst-read all 12 data bytes in one I2C transaction.
+1. **Update the README accuracy numbers** from the `experiments` run of round 2.
+2. **Gyro digital low-pass.** Confirm the LSM6DS3TR-C's CTRL1_XL / CTRL4_C / CTRL6_C bits in
+   the TR-C datasheet (the ST site wasn't reachable from here) before setting the filters;
+   the Seeed library's `accelBandWidth` setting was written for the older LSM6DS3.
 3. **Bluetooth privacy (finding 6).** Require bonding with LE Secure Connections where
    ArduinoBLE supports it on this core.
-4. **Letter segmentation (finding 11).** A segmenter on the still flag plus pen-up gaps, with
-   a test on a simulated stream of several letters.
-5. **Battery (finding 12).** Blink instead of a solid LED; sleep the IMU and microphone while
+4. **Battery (finding 12).** Blink instead of a solid LED; sleep the IMU and microphone while
    disconnected.
-6. Small items: `reconstruct_tip` takes an unused `pen` argument; `train.py` could use CUDA.
-7. Retune `PEN_ON_DB` / `PEN_OFF_DB` once real recordings exist (needs the hardware).
+5. **Segmenter in the pipeline.** Use `segment.py` to cut a simulated word stream and train
+   or test on the cut letters, to see how much imperfect cuts cost.
+6. Retune `PEN_ON_DB` / `PEN_OFF_DB` and the still thresholds once real recordings exist
+   (needs the hardware).

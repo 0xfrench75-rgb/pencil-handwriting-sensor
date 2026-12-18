@@ -87,7 +87,7 @@ All results are from simulated data, not a real device.</p>
 <p>A virtual person writes a letter with the pencil tip. A hand model decides how the pencil tilts
 (fingers move the tip, the wrist follows more slowly), so the top moves along a <em>different,
 larger and twisted</em> path. A virtual IMU on the top measures what a real
-LSM6DSOX/BMI270-class chip would: acceleration including gravity and rotation speed, at 100 Hz,
+LSM6DS3TR-C (the chip on the XIAO nRF52840 Sense) would: acceleration including gravity and rotation speed, at 100 Hz,
 with realistic noise, bias, scale error and a crooked mount. A virtual contact microphone reports
 when graphite is scratching paper, with delay and 1% errors. Each writer differs in letter size,
 slant, speed, pencil angle, grip, and pencil length (10–19 cm).</p>

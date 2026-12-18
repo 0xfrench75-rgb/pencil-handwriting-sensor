@@ -230,17 +230,48 @@ def simulate(letter, w, rng):
     )
 
 
-def add_sensor_noise(imu, pen, rng, mult=1.0):
-    """Consumer MEMS IMU (LSM6DSOX/BMI270 class, factory-calibrated) + contact-mic pen detector."""
+# LSM6DS3TR-C (the IMU on the XIAO nRF52840 Sense), from ST's LSM6DS3 datasheet, table 3:
+# zero-g offset typ. +-40 mg, zero-rate level typ. +-10 dps, noise density 90 ug/sqrt(Hz)
+# (accelerometer, +-4 g) and 7 mdps/sqrt(Hz) (gyro). At 208 Hz ODR the noise bandwidth is
+# about 104 Hz, which gives the per-sample noise below. Offsets are drawn so that the
+# typical value is about 2 sigma.
+ACC_OFFSET_SD = 0.2              # m/s^2, ~20 mg, as it leaves the factory
+ACC_OFFSET_CAL_SD = 0.05         # m/s^2, ~5 mg left after tools/record.py --calibrate-acc
+ACC_NOISE_SD = 90e-6 * G * 104 ** 0.5   # ~0.009 m/s^2
+GYR_OFFSET_SD = np.radians(5.0)  # rad/s
+GYR_NOISE_SD = np.radians(7e-3 * 104 ** 0.5)  # ~0.0012 rad/s
+
+
+def add_sensor_noise(imu, pen, rng, mult=1.0, acc_calibrated=True):
+    """LSM6DS3TR-C-like IMU + contact-mic pen detector.
+
+    The offsets are drawn once per call, so each letter gets its own; `mult` scales every
+    error term for the noise experiments. acc_calibrated=True models a board whose
+    accelerometer offset was measured once with the six-pose calibration; False models the
+    chip as it ships. The gyro offset is always the uncalibrated one (remove_gyro_bias or
+    reconstruct_tip take it out per letter).
+    """
     n = len(imu)
     acc = imu[:, :3] * (1 + rng.normal(0, 0.01 * mult, 3))
-    acc = acc + rng.normal(0, 0.04 * mult, 3) + rng.normal(0, 0.015 * mult, (n, 3))
-    gyr = imu[:, 3:] + rng.normal(0, 0.01 * mult, 3) + rng.normal(0, 0.004 * mult, (n, 3))
+    acc_off = ACC_OFFSET_CAL_SD if acc_calibrated else ACC_OFFSET_SD
+    acc = acc + rng.normal(0, acc_off * mult, 3) + rng.normal(0, ACC_NOISE_SD * mult, (n, 3))
+    gyr = imu[:, 3:] + rng.normal(0, GYR_OFFSET_SD * mult, 3) + rng.normal(0, GYR_NOISE_SD * mult, (n, 3))
     delay = rng.integers(1, 4)
     p = np.concatenate([np.zeros(delay, bool), pen[:-delay]])
     flips = rng.random(n) < 0.01 * mult
     p = np.where(flips, ~p, p)
     return np.hstack([acc, gyr]), p
+
+
+def remove_gyro_bias(imu, n_still=20):
+    """Subtract the gyro reading of the still moment before the letter (its zero-rate offset).
+
+    The pencil is held still for a moment before writing; the firmware's still flag marks it
+    in real recordings.
+    """
+    out = imu.copy()
+    out[:, 3:] -= imu[:n_still, 3:].mean(0)
+    return out
 
 
 def align_roll(imu, n_rest=20):
@@ -258,7 +289,7 @@ def align_roll(imu, n_rest=20):
     return out
 
 
-def reconstruct_tip(imu, pen, pencil_len, azim):
+def reconstruct_tip(imu, pencil_len, azim):
     """Dead-reckon the tip path from top-mounted IMU data.
 
     Uses the still moments before and after the letter: they give the gyro bias, gravity

@@ -7,7 +7,8 @@ or drawings.
 ```
 firmware/pencilcap/   Arduino firmware for the Seeed XIAO nRF52840 Sense
 tools/record.py       Records the Bluetooth stream to CSV (for training data)
-tools/pencilproto.py  Packet format, sequence counting and axis remapping
+tools/pencilproto.py  Packet format, sequence counting, axis and offset calibration
+tools/segment.py      Splits a recording into letters
 simulation/           Physics simulation + AI recognition experiments
 tests/                Checks that run without hardware (pytest)
 ```
@@ -47,6 +48,11 @@ It sends one 16-byte packet per sample at 100 Hz:
 | 1 | sequence number (detects lost samples) |
 | 2–13 | int16 accel x/y/z (±4 g, 0.122 mg/LSB), gyro x/y/z (±500 dps, 17.5 mdps/LSB) |
 | 14 | flags: bit0 pen on paper, bit1 pencil still, bit2 button held |
+
+The motion values are raw, offsets included. The firmware reads all six in one I2C
+transaction, so they come from the same sensor sample. "Still" means the readings barely
+varied over the last 100 ms; the firmware learns the gyro's zero-rate offset (up to about
+±10 dps on this chip) during those moments, so the flag works whatever the offset.
 | 15 | microphone scratch level above the noise floor, 0.5 dB steps |
 
 Send one byte to the RX characteristic: `P` pauses, `R` resumes, `Z` re-learns the
@@ -59,11 +65,18 @@ number leaves the pencil, never audio.
 
 ```bash
 pip install bleak
+python tools/record.py --calibrate-acc       # once per board: six still poses
 python tools/record.py --calibrate-axes      # once per board
 python tools/record.py --label A --seconds 20 --out A_001.csv
 ```
 
-**Calibrate the axes first.** The simulation and the model expect z to run along the
+**Calibrate the accelerometer offset.** Straight from the factory, the LSM6DS3TR-C's
+accelerometer can be off by about 40 mg per axis. `--calibrate-acc` asks you to hold the
+cap still in six poses (each face down in turn), fits a sphere through the six readings,
+and saves the offset to `acc_offset.json`; recordings subtract it. In the simulation this
+cuts the median shape error of a rebuilt letter from 0.19 to 0.14 of the letter height.
+
+**Then calibrate the axes.** The simulation and the model expect z to run along the
 pencil, from the tip to the top. On the board, the chip's z axis is perpendicular to the
 board, so with the board mounted lengthwise the pencil runs along one of the chip's other
 axes. `--calibrate-axes` asks you to hold the pencil upright, tip down, for 3 seconds, finds
@@ -93,6 +106,11 @@ The blind read in Approach B is a manual step: someone (a person or a vision mod
 `vision_result.gen.json` (copy `vision_result.example.json`). Until then `report.html`
 says the read hasn't been done. The median shape error is computed from the key.
 
+The simulated sensor uses the LSM6DS3TR-C's datasheet figures (offsets of about ±40 mg
+and ±10 dps, noise of 90 µg/√Hz and 7 mdps/√Hz). The numbers below are from before that
+change, with a smaller, guessed offset; the `experiments` workflow re-runs the training on
+every pull request that changes the simulation, and the run summary shows the new numbers.
+
 - **Trained AI on raw motion:** 99% of capital letters correct for writers it never saw.
   The key step is correcting for how the cap is rotated on the pencil, using gravity
   while the pencil is still. Without it, accuracy is 92%.
@@ -101,7 +119,14 @@ says the read hasn't been done. The median shape error is computed from the key.
 
 These are upper bounds. Simulated writers all use the same letter shapes and stroke order,
 and every simulated letter is cut out exactly, with a still moment before and after it.
-On a real stream, something has to find where each letter starts and ends.
+
+### Finding the letters in a stream
+
+`tools/segment.py` splits a continuous recording into letters: a pen-up gap with a still
+moment of at least 0.15 s ends a letter, while the air moves between strokes of one letter
+don't. On simulated five-letter words it found every letter boundary within 5 samples in
+30 of 30 words. Real writers don't always pause between letters, so expect it to do worse
+on real data.
 
 ## Tests
 
@@ -112,8 +137,9 @@ pytest
 
 They check the packet format against the firmware's layout, sequence counting across the
 255→0 wrap, the axis calibration, the report step on a fresh clone, that the roll
-correction really removes the cap's rotation, and that the reconstruction stays close on
-clean simulated data. GitHub Actions runs them, and compiles the firmware, on every pull
+correction really removes the cap's rotation, that the reconstruction stays close on
+clean simulated data, the accelerometer offset fit, and letter segmentation on simulated
+words. GitHub Actions runs them, and compiles the firmware, on every pull
 request.
 
 ## Status

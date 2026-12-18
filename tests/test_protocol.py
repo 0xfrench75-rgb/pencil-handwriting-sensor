@@ -82,3 +82,46 @@ def test_recorder_rows_and_gap_rows_line_up():
     gaps = record.gap_rows(10, 2, "A")
     assert [g[0] for g in gaps] == ["0.10", "0.11"]
     assert all(len(g) == len(record.HEADER) and g[-1] == "A" and g[3] == "" for g in gaps)
+
+
+SIX_POSES = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+
+def test_acc_offset_fit_recovers_offset_from_six_poses():
+    off = (0.35, -0.2, 0.12)  # ~36, 20, 12 mg
+    means = [tuple(pp.G * d + o for d, o in zip(p, off)) for p in SIX_POSES]
+    fit, radius = pp.fit_acc_offset(means)
+    assert fit == pytest.approx(off, abs=1e-9)
+    assert radius == pytest.approx(pp.G)
+    assert pp.apply_acc_offset(fit, means[0]) == pytest.approx((pp.G, 0, 0))
+
+
+def test_acc_offset_fit_works_with_tilted_noisy_poses():
+    import random
+
+    rnd = random.Random(3)
+    off = (-0.3, 0.25, 0.05)
+    means = []
+    for _ in range(6):
+        d = [rnd.gauss(0, 1) for _ in range(3)]
+        n = math.sqrt(sum(v * v for v in d))
+        means.append(tuple(pp.G * v / n + o + rnd.gauss(0, 0.003) for v, o in zip(d, off)))
+    fit, radius = pp.fit_acc_offset(means)
+    assert fit == pytest.approx(off, abs=0.02)
+    assert radius == pytest.approx(pp.G, abs=0.02)
+
+
+def test_acc_offset_fit_rejects_too_few_or_flat_poses():
+    with pytest.raises(ValueError):
+        pp.fit_acc_offset([(pp.G, 0, 0)] * 3)
+    with pytest.raises(ValueError):
+        pp.fit_acc_offset([(pp.G, 0, 0)] * 6)  # one pose six times can't locate a sphere
+
+
+def test_acc_offset_file_round_trip(tmp_path):
+    path = tmp_path / "acc.json"
+    pp.save_acc_offset(path, (0.1, -0.2, 0.3), 9.81)
+    assert pp.load_acc_offset(path) == (0.1, -0.2, 0.3)
+    path.write_text(json.dumps({"acc_offset_ms2": [5, 0, 0]}))
+    with pytest.raises(ValueError):
+        pp.load_acc_offset(path)

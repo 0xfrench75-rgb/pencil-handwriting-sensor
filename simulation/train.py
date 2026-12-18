@@ -10,12 +10,12 @@ import torch
 import torch.nn as nn
 
 import sim
-from sim import align_roll
+from sim import align_roll, remove_gyro_bias
 
 N_USERS, REPS, SEQ = 20, 15, 96
 TEST_USERS = list(range(15, 20))
 torch.set_num_threads(8)
-DEV = "mps" if torch.backends.mps.is_available() else "cpu"
+DEV = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
 
 def build_dataset(seed=0):
@@ -31,8 +31,10 @@ def build_dataset(seed=0):
     return writers, data
 
 
-def features(s, rng, placement="top", noise=1.0, use_pen=True, align=True):
-    imu, pen = sim.add_sensor_noise(s["imu_" + placement], s["pen"], rng, noise)
+def features(s, rng, placement="top", noise=1.0, use_pen=True, align=True, acc_calibrated=True, gyro_debias=True):
+    imu, pen = sim.add_sensor_noise(s["imu_" + placement], s["pen"], rng, noise, acc_calibrated)
+    if gyro_debias:
+        imu = remove_gyro_bias(imu)
     if align:
         imu = align_roll(imu)
     x = np.hstack([imu, pen[:, None].astype(float) if use_pen else np.zeros((len(pen), 1))])
@@ -102,6 +104,8 @@ if __name__ == "__main__":
         ("no_pen_channel", dict(train_users=train15, use_pen=False)),
         ("no_roll_alignment", dict(train_users=train15, align=False)),
         ("no_roll_alignment_users_5", dict(train_users=list(range(5)), align=False)),
+        ("no_acc_calibration", dict(train_users=train15, acc_calibrated=False)),
+        ("no_gyro_bias_removal", dict(train_users=train15, gyro_debias=False)),
         ("noise_x3", dict(train_users=train15, noise=3.0)),
         ("noise_x10", dict(train_users=train15, noise=10.0)),
         ("train_users_2", dict(train_users=list(range(2)))),
