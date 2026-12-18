@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The Seeed nRF52 core packages the build with adafruit-nrfutil after compiling.
+      - run: pipx install adafruit-nrfutil
       - uses: arduino/compile-sketches@v1
         with:
           fqbn: Seeeduino:mbed:xiaonRF52840Sense
