@@ -1,21 +1,63 @@
-"""Assemble report.html from the generated figures and results."""
+"""Assemble report.html from the generated figures and results.
+
+Inputs (all written by the other scripts, run from this folder):
+    results.gen.json        train.py
+    vision_key.gen.json     vision_test.py (answer key, with each letter's shape error)
+    fig_*.png, vision_blind.png   figures.py and vision_test.py
+
+The blind-read score is the one manual step. After someone has read vision_blind.png
+without the key, copy vision_result.example.json to vision_result.gen.json and fill in
+their score. Until then the report leaves that score out instead of failing.
+"""
 import base64
 import json
+import os
+import statistics
+import sys
 
-r = json.load(open("results.gen.json"))
-v = json.load(open("vision_result.gen.json"))
+
+def load_json(path):
+    with open(path) as f:
+        return json.load(f)
 
 
 def img(path, alt):
-    data = base64.b64encode(open(path, "rb").read()).decode()
+    with open(path, "rb") as f:
+        data = base64.b64encode(f.read()).decode()
     return f'<img src="data:image/png;base64,{data}" alt="{alt}">'
 
 
-def pct(k):
-    return f'{r[k]["acc"] * 100:.0f}%'
+def median_shape_error(key):
+    """Median rebuilt-letter error as a fraction of letter height, from vision_test.py's key."""
+    errs = [item["err"] for item in key if "err" in item]
+    return statistics.median(errs) if errs else None
 
 
-html = f"""<!doctype html><html><head><meta charset="utf-8">
+def vision_sections(v):
+    """(tile, paragraph) for the blind read, or a note when no one has done the read yet."""
+    if v is None:
+        tile = ('<div class="tile"><b>not run</b><span>blind read of the rebuilt shapes: fill in '
+                '<code>vision_result.gen.json</code> after reading vision_blind.png without the key</span></div>')
+        para = ('<p><b>Blind result: not recorded yet.</b> Read <code>vision_blind.png</code> without '
+                'looking at <code>vision_key.gen.json</code>, then fill in <code>vision_result.gen.json</code> '
+                '(see <code>vision_result.example.json</code>).</p>')
+        return tile, para
+    tile = (f'<div class="tile"><b>{v["correct"]}/{v["total"]}</b><span>letters a vision AI read correctly '
+            'from the rebuilt shapes alone (manual blind read)</span></div>')
+    wrong = "; ".join(v.get("wrong", [])) or "none"
+    para = (f'<p><b>Blind result: {v["correct"]}/{v["total"]} correct ({v["correct"] / v["total"]:.0%}).</b> '
+            f'Mistakes: {wrong}.</p>')
+    return tile, para
+
+
+def build(r, key, v):
+    def pct(k):
+        return f'{r[k]["acc"] * 100:.0f}%'
+
+    med = median_shape_error(key)
+    med_text = f"{med:.2f}×" if med is not None else "n/a"
+    vision_tile, vision_para = vision_sections(v)
+    return f"""<!doctype html><html><head><meta charset="utf-8">
 <title>Pencil-top sensor simulation</title>
 <style>
 body {{ font: 16px/1.55 -apple-system, system-ui, sans-serif; color:#191919; max-width: 1000px;
@@ -37,8 +79,8 @@ All results are from simulated data, not a real device.</p>
 
 <div class="tiles">
 <div class="tile"><b>{pct("main")}</b><span>letters recognized by the trained AI (writers it never saw)</span></div>
-<div class="tile"><b>{v["correct"]}/{v["total"]}</b><span>letters a vision AI read correctly from the rebuilt shapes alone (blind test)</span></div>
-<div class="tile"><b>~0.16×</b><span>median shape error of the rebuilt letter, as a fraction of letter height</span></div>
+{vision_tile}
+<div class="tile"><b>{med_text}</b><span>median shape error of the rebuilt letter, as a fraction of letter height (computed from vision_key.gen.json)</span></div>
 </div>
 
 <h2>1. What the simulation does</h2>
@@ -78,8 +120,7 @@ converts top motion into tip motion. The rebuilt shapes were shuffled and read b
 model (Claude, the model that wrote this report), the same way GPT-6.3 Astra would get them as
 images.</p>
 {img("vision_blind.png", "Rebuilt letters, shuffled")}
-<p><b>Blind result: {v["correct"]}/{v["total"]} correct ({v["correct"] / v["total"]:.0%}).</b>
-Mistakes: {"; ".join(v["wrong"])}.</p>
+{vision_para}
 <p class="note">An earlier blind run on two other writers, before a small fix to the hand model,
 scored 47/52 (90%). The most common confusion is P/B/R, letters that differ only in a small bump.
 Context from whole words (which an LLM is good at) would fix many of these.</p>
@@ -103,5 +144,22 @@ accuracy to be lower until the model is trained on real recordings.</li>
 <p class="sub">Files: <code>sim.py</code> (physics + reconstruction), <code>train.py</code> (AI training and experiments),
 <code>vision_test.py</code> (blind test), <code>figures.py</code>, <code>build_report.py</code>.</p>
 </body></html>"""
-open("report.html", "w").write(html)
-print("report.html written")
+
+
+def main(folder="."):
+    def path(name):
+        return os.path.join(folder, name)
+
+    r = load_json(path("results.gen.json"))
+    key = load_json(path("vision_key.gen.json"))
+    v = load_json(path("vision_result.gen.json")) if os.path.exists(path("vision_result.gen.json")) else None
+    if v is None:
+        print("vision_result.gen.json not found: the report leaves out the blind-read score", file=sys.stderr)
+    html = build(r, key, v)
+    with open(path("report.html"), "w") as f:
+        f.write(html)
+    print("report.html written")
+
+
+if __name__ == "__main__":
+    main()

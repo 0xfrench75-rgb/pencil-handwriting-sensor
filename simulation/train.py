@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 
 import sim
+from sim import align_roll
 
 N_USERS, REPS, SEQ = 20, 15, 96
 TEST_USERS = list(range(15, 20))
@@ -28,21 +29,6 @@ def build_dataset(seed=0):
                 s["user"], s["label"] = u, li
                 data.append(s)
     return writers, data
-
-
-def align_roll(imu, n_rest=20):
-    """Rotate x/y so gravity, seen while the pencil is still, always points the same way.
-
-    Removes how the cap happens to be rotated around the pencil, which differs per user.
-    """
-    g = imu[:n_rest, :3].mean(0)
-    phi = np.arctan2(g[1], g[0])
-    c, s = np.cos(-phi), np.sin(-phi)
-    out = imu.copy()
-    for k in (0, 3):
-        x, y = imu[:, k], imu[:, k + 1]
-        out[:, k], out[:, k + 1] = c * x - s * y, s * x + c * y
-    return out
 
 
 def features(s, rng, placement="top", noise=1.0, use_pen=True, align=True):

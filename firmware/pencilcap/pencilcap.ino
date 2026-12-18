@@ -33,7 +33,7 @@ constexpr int BUTTON_PIN = D1;  // tactile switch from D1 to GND (optional)
 // noise. These thresholds are starting points; tune them with tools/record.py.
 constexpr float PEN_ON_DB = 9.0f;
 constexpr float PEN_OFF_DB = 5.0f;
-constexpr int PEN_HOLD_SAMPLES = 4;  // keep "pen down" through 40 ms gaps in the scratch
+constexpr uint32_t PEN_HOLD_MS = 40;  // keep "pen down" through 40 ms gaps in the scratch
 
 constexpr float STILL_GYRO_DPS = 3.0f;
 constexpr float STILL_ACC_G = 0.03f;
@@ -47,14 +47,19 @@ BLEService batteryService("180F");
 BLEUnsignedCharCharacteristic batteryLevel("2A19", BLERead | BLENotify);
 
 // Filled by the PDM interrupt, drained once per IMU sample.
-short pdmBuf[512];
+// The PDM library calls onPdmData once per full buffer, so the buffer size sets how often
+// a new microphone level exists: 320 bytes = 160 samples = 10 ms at 16 kHz, one level per
+// 100 Hz IMU sample. (1024 bytes gave a level only every 32 ms, so 2 of 3 packets had none.)
+constexpr int PDM_BUFFER_BYTES = 320;
+short pdmBuf[PDM_BUFFER_BYTES];  // room for twice the buffer, in case a callback runs late
 volatile float micEnergySum = 0;
 volatile uint32_t micCount = 0;
 volatile short micLast = 0;
 
 float micFloorDb = NAN;
+float micLastDb = NAN;  // last valid level, sent when a sample has no fresh audio
 bool penDown = false;
-int penHold = 0;
+uint32_t lastLoudMs = 0;
 bool streaming = true;
 uint8_t seq = 0;
 uint32_t nextSampleUs = 0;
@@ -62,6 +67,7 @@ uint32_t lastBatteryMs = 0;
 
 void onPdmData() {
   int bytes = PDM.available();
+  if (bytes > (int)sizeof(pdmBuf)) bytes = sizeof(pdmBuf);
   PDM.read(pdmBuf, bytes);
   int n = bytes / 2;
   float sum = 0;
@@ -87,20 +93,23 @@ float readMicDb() {
   return 10.0f * log10f(sum / n + 1.0f);
 }
 
-// Tracks the quiet level: drops instantly to quieter readings, creeps up slowly so
-// that writing (loud) never becomes the new floor.
+// Tracks the quiet level: drops instantly to quieter readings, and creeps up slowly only
+// while the pen is up, so a long stretch of writing never becomes the new floor.
 void updatePen(float db) {
   if (isnan(db)) return;
+  micLastDb = db;
   if (isnan(micFloorDb) || db < micFloorDb) micFloorDb = db;
-  else micFloorDb += 0.002f * (db - micFloorDb);
+  else if (!penDown) micFloorDb += 0.002f * (db - micFloorDb);
 
   float above = db - micFloorDb;
+  uint32_t now = millis();
   if (above > PEN_ON_DB) {
     penDown = true;
-    penHold = PEN_HOLD_SAMPLES;
-  } else if (above < PEN_OFF_DB) {
-    if (penHold > 0) penHold--;
-    else penDown = false;
+    lastLoudMs = now;
+  } else if (above >= PEN_OFF_DB) {
+    if (penDown) lastLoudMs = now;  // between the thresholds: stay down
+  } else if (penDown && now - lastLoudMs > PEN_HOLD_MS) {
+    penDown = false;
   }
 }
 
@@ -130,6 +139,11 @@ void handleCommands() {
   if (cmd == 'P') streaming = false;
   else if (cmd == 'R') streaming = true;
   else if (cmd == 'Z') micFloorDb = NAN;
+}
+
+// A new connection always starts streaming, even if the last one paused it with 'P'.
+void onConnect(BLEDevice central) {
+  streaming = true;
 }
 
 void putI16(uint8_t* p, int16_t v) {
@@ -162,7 +176,7 @@ void setup() {
   }
 
   PDM.onReceive(onPdmData);
-  PDM.setBufferSize(sizeof(pdmBuf));
+  PDM.setBufferSize(PDM_BUFFER_BYTES);
   if (!PDM.begin(1, 16000)) {
     // Keep running without pen detection; flags bit0 stays 0.
   }
@@ -178,6 +192,7 @@ void setup() {
   BLE.setLocalName("PencilCap");
   BLE.setDeviceName("PencilCap");
   BLE.setConnectionInterval(6, 12);  // 7.5-15 ms, enough for 100 notifications/s
+  BLE.setEventHandler(BLEConnected, onConnect);
   uartService.addCharacteristic(rxChar);
   uartService.addCharacteristic(txChar);
   batteryService.addCharacteristic(batteryLevel);
@@ -231,7 +246,8 @@ void loop() {
   putI16(pkt + 10, gy);
   putI16(pkt + 12, gz);
   pkt[14] = (penDown ? 1 : 0) | (still ? 2 : 0) | (button ? 4 : 0);
-  float above = isnan(micDb) || isnan(micFloorDb) ? 0 : micDb - micFloorDb;
+  float level = isnan(micDb) ? micLastDb : micDb;
+  float above = isnan(level) || isnan(micFloorDb) ? 0 : level - micFloorDb;
   pkt[15] = (uint8_t)constrain(above * 2.0f, 0.0f, 255.0f);
   txChar.writeValue(pkt, sizeof(pkt));
 }

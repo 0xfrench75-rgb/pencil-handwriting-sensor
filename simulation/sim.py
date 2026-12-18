@@ -243,6 +243,21 @@ def add_sensor_noise(imu, pen, rng, mult=1.0):
     return np.hstack([acc, gyr]), p
 
 
+def align_roll(imu, n_rest=20):
+    """Rotate x/y around the pencil axis (z) so gravity, seen while the pencil is still, always points the same way.
+
+    Removes how the cap happens to be rotated around the pencil, which differs per user.
+    """
+    g = imu[:n_rest, :3].mean(0)
+    phi = np.arctan2(g[1], g[0])
+    c, s = np.cos(-phi), np.sin(-phi)
+    out = imu.copy()
+    for k in (0, 3):
+        x, y = imu[:, k], imu[:, k + 1]
+        out[:, k], out[:, k + 1] = c * x - s * y, s * x + c * y
+    return out
+
+
 def reconstruct_tip(imu, pen, pencil_len, azim):
     """Dead-reckon the tip path from top-mounted IMU data.
 
