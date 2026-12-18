@@ -12,6 +12,8 @@
 //   [0]     0xA5 sync
 //   [1]     sequence number (wraps at 256, use it to detect dropped samples)
 //   [2..13] int16 ax, ay, az, gx, gy, gz  (raw; see ACC_LSB_G / GYR_LSB_DPS)
+//           The gyro values are sent raw, offset included; the host removes the offset
+//           using the still moments (see simulation/sim.py remove_gyro_bias).
 //   [14]    flags: bit0 pen on paper, bit1 pencil still, bit2 button held
 //   [15]    microphone scratch level, 0.5 dB per step above the noise floor
 //
@@ -33,10 +35,22 @@ constexpr int BUTTON_PIN = D1;  // tactile switch from D1 to GND (optional)
 // noise. These thresholds are starting points; tune them with tools/record.py.
 constexpr float PEN_ON_DB = 9.0f;
 constexpr float PEN_OFF_DB = 5.0f;
-constexpr int PEN_HOLD_SAMPLES = 4;  // keep "pen down" through 40 ms gaps in the scratch
+constexpr uint32_t PEN_HOLD_MS = 40;  // keep "pen down" through 40 ms gaps in the scratch
 
-constexpr float STILL_GYRO_DPS = 3.0f;
-constexpr float STILL_ACC_G = 0.03f;
+// Stillness. The LSM6DS3TR-C's gyro reads up to about +-10 dps when not turning (its
+// zero-rate offset), so comparing the raw rate to a fixed threshold could miss every still
+// moment. Instead the firmware tests how much the readings vary over the last 100 ms, which the
+// offset doesn't change, and learns the offset itself during still moments.
+constexpr float STILL_GYRO_SD_DPS = 0.5f;  // gyro noise is ~0.07 dps rms, writing is far above
+constexpr float STILL_ACC_SD_G = 0.01f;
+constexpr float STILL_GYRO_DPS = 3.0f;     // after the learned offset is removed
+constexpr int STILL_WINDOW = 10;           // samples (100 ms) the variance is measured over
+constexpr float BIAS_ALPHA = 0.02f;        // offset learning rate while still
+
+// LSM6DS3TR-C registers used for the burst read.
+constexpr uint8_t REG_CTRL3_C = 0x12;
+constexpr uint8_t CTRL3_C_BDU_IF_INC = 0x44;  // block data update + address auto-increment
+constexpr uint8_t REG_OUTX_L_G = 0x22;        // gx, gy, gz, ax, ay, az follow (12 bytes)
 
 LSM6DS3 imu(I2C_MODE, 0x6A);
 
@@ -47,21 +61,83 @@ BLEService batteryService("180F");
 BLEUnsignedCharCharacteristic batteryLevel("2A19", BLERead | BLENotify);
 
 // Filled by the PDM interrupt, drained once per IMU sample.
-short pdmBuf[512];
+// The PDM library calls onPdmData once per full buffer, so the buffer size sets how often
+// a new microphone level exists: 320 bytes = 160 samples = 10 ms at 16 kHz, one level per
+// 100 Hz IMU sample. (1024 bytes gave a level only every 32 ms, so 2 of 3 packets had none.)
+constexpr int PDM_BUFFER_BYTES = 320;
+short pdmBuf[PDM_BUFFER_BYTES];  // room for twice the buffer, in case a callback runs late
 volatile float micEnergySum = 0;
 volatile uint32_t micCount = 0;
 volatile short micLast = 0;
 
 float micFloorDb = NAN;
+float micLastDb = NAN;  // last valid level, sent when a sample has no fresh audio
 bool penDown = false;
-int penHold = 0;
+uint32_t lastLoudMs = 0;
 bool streaming = true;
 uint8_t seq = 0;
 uint32_t nextSampleUs = 0;
 uint32_t lastBatteryMs = 0;
 
+// Last STILL_WINDOW samples, for the stillness test.
+float gyroWin[STILL_WINDOW][3];
+float accWin[STILL_WINDOW];
+int winPos = 0, winFill = 0;
+float gyroBias[3] = {0, 0, 0};
+bool biasKnown = false;
+
+// Adds a sample to the window, learns the gyro offset while still, returns the still flag.
+bool updateStill(const float gDps[3], float accG) {
+  for (int i = 0; i < 3; i++) gyroWin[winPos][i] = gDps[i];
+  accWin[winPos] = accG;
+  winPos = (winPos + 1) % STILL_WINDOW;
+  if (winFill < STILL_WINDOW) winFill++;
+  if (winFill < STILL_WINDOW) return false;
+
+  float gMean[3] = {0, 0, 0}, aMean = 0;
+  for (int k = 0; k < STILL_WINDOW; k++) {
+    for (int i = 0; i < 3; i++) gMean[i] += gyroWin[k][i];
+    aMean += accWin[k];
+  }
+  for (int i = 0; i < 3; i++) gMean[i] /= STILL_WINDOW;
+  aMean /= STILL_WINDOW;
+  float gVar = 0, aVar = 0;
+  for (int k = 0; k < STILL_WINDOW; k++) {
+    for (int i = 0; i < 3; i++) gVar += sq(gyroWin[k][i] - gMean[i]);
+    aVar += sq(accWin[k] - aMean);
+  }
+  gVar /= STILL_WINDOW;
+  aVar /= STILL_WINDOW;
+
+  bool quiet = sqrtf(gVar) < STILL_GYRO_SD_DPS && sqrtf(aVar) < STILL_ACC_SD_G;
+  if (quiet) {
+    for (int i = 0; i < 3; i++) {
+      if (!biasKnown) gyroBias[i] = gMean[i];
+      else gyroBias[i] += BIAS_ALPHA * (gMean[i] - gyroBias[i]);
+    }
+    biasKnown = true;
+  }
+  float rate = 0;
+  for (int i = 0; i < 3; i++) rate += sq(gDps[i] - gyroBias[i]);
+  // A slow steady turn varies little too, so the offset-corrected rate must also be small.
+  return quiet && sqrtf(rate) < STILL_GYRO_DPS;
+}
+
+// Reads gyro and accelerometer in one I2C transaction, so all six values come from the
+// same sample (six separate reads could straddle a sensor update).
+bool readImu(int16_t a[3], int16_t g[3]) {
+  uint8_t b[12];
+  if (imu.readRegisterRegion(b, REG_OUTX_L_G, sizeof(b)) != 0) return false;
+  for (int i = 0; i < 3; i++) {
+    g[i] = (int16_t)(b[2 * i] | (b[2 * i + 1] << 8));
+    a[i] = (int16_t)(b[6 + 2 * i] | (b[6 + 2 * i + 1] << 8));
+  }
+  return true;
+}
+
 void onPdmData() {
   int bytes = PDM.available();
+  if (bytes > (int)sizeof(pdmBuf)) bytes = sizeof(pdmBuf);
   PDM.read(pdmBuf, bytes);
   int n = bytes / 2;
   float sum = 0;
@@ -87,20 +163,23 @@ float readMicDb() {
   return 10.0f * log10f(sum / n + 1.0f);
 }
 
-// Tracks the quiet level: drops instantly to quieter readings, creeps up slowly so
-// that writing (loud) never becomes the new floor.
+// Tracks the quiet level: drops instantly to quieter readings, and creeps up slowly only
+// while the pen is up, so a long stretch of writing never becomes the new floor.
 void updatePen(float db) {
   if (isnan(db)) return;
+  micLastDb = db;
   if (isnan(micFloorDb) || db < micFloorDb) micFloorDb = db;
-  else micFloorDb += 0.002f * (db - micFloorDb);
+  else if (!penDown) micFloorDb += 0.002f * (db - micFloorDb);
 
   float above = db - micFloorDb;
+  uint32_t now = millis();
   if (above > PEN_ON_DB) {
     penDown = true;
-    penHold = PEN_HOLD_SAMPLES;
-  } else if (above < PEN_OFF_DB) {
-    if (penHold > 0) penHold--;
-    else penDown = false;
+    lastLoudMs = now;
+  } else if (above >= PEN_OFF_DB) {
+    if (penDown) lastLoudMs = now;  // between the thresholds: stay down
+  } else if (penDown && now - lastLoudMs > PEN_HOLD_MS) {
+    penDown = false;
   }
 }
 
@@ -132,6 +211,11 @@ void handleCommands() {
   else if (cmd == 'Z') micFloorDb = NAN;
 }
 
+// A new connection always starts streaming, even if the last one paused it with 'P'.
+void onConnect(BLEDevice central) {
+  streaming = true;
+}
+
 void putI16(uint8_t* p, int16_t v) {
   p[0] = v & 0xFF;
   p[1] = (v >> 8) & 0xFF;
@@ -160,9 +244,10 @@ void setup() {
       delay(100);
     }
   }
+  imu.writeRegister(REG_CTRL3_C, CTRL3_C_BDU_IF_INC);
 
   PDM.onReceive(onPdmData);
-  PDM.setBufferSize(sizeof(pdmBuf));
+  PDM.setBufferSize(PDM_BUFFER_BYTES);
   if (!PDM.begin(1, 16000)) {
     // Keep running without pen detection; flags bit0 stays 0.
   }
@@ -178,6 +263,7 @@ void setup() {
   BLE.setLocalName("PencilCap");
   BLE.setDeviceName("PencilCap");
   BLE.setConnectionInterval(6, 12);  // 7.5-15 ms, enough for 100 notifications/s
+  BLE.setEventHandler(BLEConnected, onConnect);
   uartService.addCharacteristic(rxChar);
   uartService.addCharacteristic(txChar);
   batteryService.addCharacteristic(batteryLevel);
@@ -198,14 +284,19 @@ void loop() {
   nextSampleUs += SAMPLE_US;
   if ((int32_t)(micros() - nextSampleUs) > 5 * (int32_t)SAMPLE_US) nextSampleUs = micros();  // don't burst after a long stall
 
-  int16_t ax = imu.readRawAccelX(), ay = imu.readRawAccelY(), az = imu.readRawAccelZ();
-  int16_t gx = imu.readRawGyroX(), gy = imu.readRawGyroY(), gz = imu.readRawGyroZ();
+  int16_t a[3], g[3];
+  if (!readImu(a, g)) {  // skip this sample; bumping seq makes the host record it as lost
+    seq++;
+    return;
+  }
+  int16_t ax = a[0], ay = a[1], az = a[2];
+  int16_t gx = g[0], gy = g[1], gz = g[2];
   float micDb = readMicDb();
   updatePen(micDb);
 
-  float gyroDps = sqrtf((float)gx * gx + (float)gy * gy + (float)gz * gz) * GYR_LSB_DPS;
+  float gDps[3] = {gx * GYR_LSB_DPS, gy * GYR_LSB_DPS, gz * GYR_LSB_DPS};
   float accG = sqrtf((float)ax * ax + (float)ay * ay + (float)az * az) * ACC_LSB_G;
-  bool still = gyroDps < STILL_GYRO_DPS && fabsf(accG - 1.0f) < STILL_ACC_G;
+  bool still = updateStill(gDps, accG);
   bool button = digitalRead(BUTTON_PIN) == LOW;
 
   if (!connected) {
@@ -231,7 +322,8 @@ void loop() {
   putI16(pkt + 10, gy);
   putI16(pkt + 12, gz);
   pkt[14] = (penDown ? 1 : 0) | (still ? 2 : 0) | (button ? 4 : 0);
-  float above = isnan(micDb) || isnan(micFloorDb) ? 0 : micDb - micFloorDb;
+  float level = isnan(micDb) ? micLastDb : micDb;
+  float above = isnan(level) || isnan(micFloorDb) ? 0 : level - micFloorDb;
   pkt[15] = (uint8_t)constrain(above * 2.0f, 0.0f, 255.0f);
   txChar.writeValue(pkt, sizeof(pkt));
 }

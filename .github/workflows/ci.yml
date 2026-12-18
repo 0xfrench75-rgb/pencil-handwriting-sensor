@@ -1,0 +1,37 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # No torch here: the tests cover the recorder, the report step and the physics,
+      # which need only numpy and scipy.
+      - run: pip install numpy scipy pytest
+      - run: pytest -q
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The Seeed nRF52 core packages the build with adafruit-nrfutil after compiling.
+      - run: pipx install adafruit-nrfutil
+      - uses: arduino/compile-sketches@v1
+        with:
+          fqbn: Seeeduino:mbed:xiaonRF52840Sense
+          platforms: |
+            - name: Seeeduino:mbed
+              source-url: https://files.seeedstudio.com/arduino/package_seeeduino_boards_index.json
+          libraries: |
+            - name: ArduinoBLE
+            - name: Seeed Arduino LSM6DS3
+          sketch-paths: |
+            - firmware/pencilcap
+          enable-deltas-report: false

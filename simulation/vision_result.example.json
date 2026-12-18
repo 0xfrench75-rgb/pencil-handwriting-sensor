@@ -1,0 +1,6 @@
+{
+ "correct": 0,
+ "total": 52,
+ "wrong": ["#12 read as B, was P", "#30 read as O, was D"],
+ "reader": "who did the blind read (a person or a vision model) and when"
+}

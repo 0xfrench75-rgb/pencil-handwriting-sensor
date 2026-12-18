@@ -1,0 +1,9 @@
+# Simulation (simulation/): train.py also needs torch.
+numpy
+scipy
+matplotlib
+torch
+# Recorder (tools/record.py)
+bleak
+# Tests
+pytest

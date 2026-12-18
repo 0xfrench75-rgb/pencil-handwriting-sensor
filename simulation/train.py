@@ -10,11 +10,12 @@ import torch
 import torch.nn as nn
 
 import sim
+from sim import align_roll, remove_gyro_bias
 
 N_USERS, REPS, SEQ = 20, 15, 96
 TEST_USERS = list(range(15, 20))
 torch.set_num_threads(8)
-DEV = "mps" if torch.backends.mps.is_available() else "cpu"
+DEV = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
 
 def build_dataset(seed=0):
@@ -30,23 +31,10 @@ def build_dataset(seed=0):
     return writers, data
 
 
-def align_roll(imu, n_rest=20):
-    """Rotate x/y so gravity, seen while the pencil is still, always points the same way.
-
-    Removes how the cap happens to be rotated around the pencil, which differs per user.
-    """
-    g = imu[:n_rest, :3].mean(0)
-    phi = np.arctan2(g[1], g[0])
-    c, s = np.cos(-phi), np.sin(-phi)
-    out = imu.copy()
-    for k in (0, 3):
-        x, y = imu[:, k], imu[:, k + 1]
-        out[:, k], out[:, k + 1] = c * x - s * y, s * x + c * y
-    return out
-
-
-def features(s, rng, placement="top", noise=1.0, use_pen=True, align=True):
-    imu, pen = sim.add_sensor_noise(s["imu_" + placement], s["pen"], rng, noise)
+def features(s, rng, placement="top", noise=1.0, use_pen=True, align=True, acc_calibrated=True, gyro_debias=True):
+    imu, pen = sim.add_sensor_noise(s["imu_" + placement], s["pen"], rng, noise, acc_calibrated)
+    if gyro_debias:
+        imu = remove_gyro_bias(imu)
     if align:
         imu = align_roll(imu)
     x = np.hstack([imu, pen[:, None].astype(float) if use_pen else np.zeros((len(pen), 1))])
@@ -116,6 +104,8 @@ if __name__ == "__main__":
         ("no_pen_channel", dict(train_users=train15, use_pen=False)),
         ("no_roll_alignment", dict(train_users=train15, align=False)),
         ("no_roll_alignment_users_5", dict(train_users=list(range(5)), align=False)),
+        ("no_acc_calibration", dict(train_users=train15, acc_calibrated=False)),
+        ("no_gyro_bias_removal", dict(train_users=train15, gyro_debias=False)),
         ("noise_x3", dict(train_users=train15, noise=3.0)),
         ("noise_x10", dict(train_users=train15, noise=10.0)),
         ("train_users_2", dict(train_users=list(range(2)))),

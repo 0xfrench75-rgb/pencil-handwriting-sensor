@@ -23,7 +23,7 @@ for wi in range(2):
     for L in sim.LETTERS:
         s = sim.simulate(L, w, rng)
         imu, pen = sim.add_sensor_noise(s["imu_top"], s["pen"], rng)
-        rec = sim.reconstruct_tip(imu, pen, len_meas, azim_cal)
+        rec = sim.reconstruct_tip(imu, len_meas, azim_cal)
         true = s["tip_xy"] - s["tip_xy"][0]
         m = s["pen"]
         err = float(np.sqrt(((rec - true)[m] ** 2).sum(1)).mean() / w["height"])
